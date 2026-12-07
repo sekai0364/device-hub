@@ -333,9 +333,11 @@ impl Shell {
             {
                 self.hub.open(&id, false);
             }
-            // 開き損ねたセッション (Failed) は 10 秒おきに開き直す。
+            // Logicool は設定の再試行を列挙時にスケジュールする。
             if let Some(s) = self.hub.session(&id) {
-                if matches!(s.status, crate::store::Status::Failed(_)) {
+                if s.info.driver != devhub_core::DriverKind::Logitech
+                    && matches!(s.status, crate::store::Status::Failed(_))
+                {
                     let due = self
                         .proc_retry
                         .get(did)

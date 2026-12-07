@@ -15,10 +15,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SCAN_EVERY: Duration = Duration::from_secs(2);
 pub const BATTERY_EVERY: Duration = Duration::from_secs(60);
+
+const SETTINGS_RETRY_EVERY: Duration = Duration::from_secs(60);
+const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(300);
 
 /// ワーカー → UI。
 pub enum Msg {
@@ -47,6 +50,8 @@ pub enum Msg {
     ReadFailed {
         id: DeviceId,
         err: String,
+        background: bool,
+        reopen: bool,
     },
     Applied {
         id: DeviceId,
@@ -195,6 +200,8 @@ pub struct Session {
     pub low_battery_warned: bool,
     /// ユーザー起点の読み込み — 完了したらトーストを出す (裏の prefetch では出さない)。
     pub read_notify: bool,
+    /// Logicool の次回設定確認。初回読み込み前と定期チェック処理中は None。
+    next_settings_check: Option<Instant>,
     /// 実測の input report レート。Raw Input で計測、UI が定期的に取得。
     /// 平均 Hz・区間レート・ピーク・間隔統計・移動量上限を含む (docs/POLLING_RATE.md)。
     pub poll: Option<rawinput::PollStats>,
@@ -202,6 +209,12 @@ pub struct Session {
 }
 
 impl Session {
+    fn schedule_settings_check(&mut self, interval: Duration) {
+        if self.info.driver == DriverKind::Logitech {
+            self.next_settings_check = Some(Instant::now() + interval);
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.status == Status::Ready && self.caps.is_some() && self.state.is_some()
     }
@@ -352,6 +365,7 @@ impl Hub {
                 progress: None,
                 low_battery_warned: false,
                 read_notify: notify,
+                next_settings_check: None,
                 switching_profile: false,
                 switch_failed: false,
                 submit_seq: 0,
@@ -599,8 +613,7 @@ impl Hub {
                 None
             }
             Msg::Scanned {
-                gen,
-                res: Ok(mut list),
+                res: Ok(mut list), ..
             } => {
                 self.scanned = true;
                 // 抜かれたデバイスのセッションを閉じる。
@@ -639,19 +652,22 @@ impl Hub {
                     .filter(|d| d.supported)
                     .map(|d| d.id.clone())
                     .collect();
+                let now = Instant::now();
                 for id in ids {
                     let Some(s) = self.sessions.get_mut(&id) else {
                         self.open(&id, false);
                         continue;
                     };
-                    // HID++ タイムアウトの再試行と、接続中の設定確認 (6 秒間隔)。
-                    if s.info.driver == DriverKind::Logitech {
-                        if matches!(s.status, Status::Failed(_)) {
-                            s.status = Status::Opening;
-                            send_open(s);
-                        } else if gen.is_multiple_of(3) && s.ready() && s.pending == 0 {
-                            let _ = s.tx.send(Job::CheckSettings { gen: s.submit_seq });
-                        }
+                    if s.next_settings_check.is_none_or(|due| now < due) {
+                        continue;
+                    }
+                    if matches!(s.status, Status::Failed(_)) {
+                        s.status = Status::Opening;
+                        s.next_settings_check = None;
+                        send_open(s);
+                    } else if s.ready() && s.pending == 0 {
+                        s.next_settings_check = None;
+                        let _ = s.tx.send(Job::CheckSettings { gen: s.submit_seq });
                     }
                 }
                 None
@@ -729,6 +745,7 @@ impl Hub {
             Msg::OpenFailed { id, err } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
                     s.status = Status::Failed(err);
+                    s.schedule_settings_check(SETTINGS_RETRY_EVERY);
                 }
                 None
             }
@@ -746,6 +763,7 @@ impl Hub {
                     }
                     s.state = Some(st);
                     s.status = Status::Ready;
+                    s.schedule_settings_check(SETTINGS_CHECK_EVERY);
                     if s.read_notify {
                         s.read_notify = false;
                         return Some((format!("{} の設定を読み込みました", s.info.name), false));
@@ -753,20 +771,27 @@ impl Hub {
                 }
                 None
             }
-            Msg::ReadFailed { id, err } => {
+            Msg::ReadFailed {
+                id,
+                err,
+                background,
+                reopen,
+            } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    let automatic_retry =
-                        s.info.driver == DriverKind::Logitech && s.status == Status::Opening;
-                    let quiet = automatic_retry && !s.read_notify;
-                    s.read_notify = false;
-                    if s.state.is_none() || automatic_retry {
+                    let logitech = s.info.driver == DriverKind::Logitech;
+                    let opening = s.status == Status::Opening;
+                    s.schedule_settings_check(SETTINGS_RETRY_EVERY);
+                    if s.state.is_none() || (logitech && (opening || reopen)) {
                         s.status = Status::Failed(err.clone());
                     }
-                    if quiet {
+                    if logitech && opening && !s.read_notify {
                         return None;
                     }
+                    if !background {
+                        s.read_notify = false;
+                    }
                 }
-                Some((format!("読み込みに失敗: {err}"), true))
+                (!background).then(|| (format!("読み込みに失敗: {err}"), true))
             }
             Msg::DirectDrive { id, err } => {
                 let s = self.sessions.get_mut(&id)?;
@@ -1104,18 +1129,12 @@ fn worker(
                                 backend.invalidate(&id);
                                 driver = None;
                             }
-                            if background {
-                                !reopen
-                                    || send(Msg::OpenFailed {
-                                        id: id.clone(),
-                                        err: e.to_string(),
-                                    })
-                            } else {
-                                send(Msg::ReadFailed {
-                                    id: id.clone(),
-                                    err: e.to_string(),
-                                })
-                            }
+                            send(Msg::ReadFailed {
+                                id: id.clone(),
+                                err: e.to_string(),
+                                background,
+                                reopen,
+                            })
                         }
                         None if background => send(Msg::OpenFailed {
                             id: id.clone(),
