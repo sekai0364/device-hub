@@ -20,6 +20,8 @@ struct Link {
     channel: Channel,
     slot: u8,
     software_id: u8,
+    /// Desired mode and host interval for this session, including manual changes.
+    preferred_profile: Option<(u8, u8)>,
 }
 
 impl Link {
@@ -64,6 +66,26 @@ impl Link {
             ));
         }
         Ok(())
+    }
+
+    fn read_profile(&mut self, mode_feature: u8, rate_feature: u8) -> HubResult<(u8, u8)> {
+        let mut mode = self.call(mode_feature, 2, &[])?[0];
+        if let Some((preferred_mode, _)) = self.preferred_profile {
+            if mode != preferred_mode {
+                self.set_mode(mode_feature, preferred_mode)?;
+                mode = preferred_mode;
+            }
+        }
+
+        let mut interval = self.call(rate_feature, 1, &[])?[0];
+        if let Some((_, preferred_interval)) = self.preferred_profile {
+            if mode == HOST as u8 && interval != preferred_interval {
+                self.set_report_interval(rate_feature, preferred_interval)?;
+                interval = preferred_interval;
+            }
+        }
+
+        Ok((mode, interval))
     }
 
     fn feature(&mut self, id: u16) -> HubResult<u8> {
@@ -159,6 +181,7 @@ pub(super) fn open(
             1
         },
         software_id: 9,
+        preferred_profile: None,
     };
     let identity = link.required_feature(0x0003)?;
     let ids = link.call(identity, 0, &[])?;
@@ -183,15 +206,9 @@ pub(super) fn open(
     } else {
         unified
     };
-    // Apply the startup settings once per connection, before the first UI read.
-    if rate_options.contains(&STARTUP_INTERVAL_MS) {
-        if link.call(mode, 2, &[])?[0] != HOST as u8 {
-            link.set_mode(mode, HOST as u8)?;
-        }
-        if link.call(rate, 1, &[])?[0] != STARTUP_INTERVAL_MS {
-            link.set_report_interval(rate, STARTUP_INTERVAL_MS)?;
-        }
-    }
+    link.preferred_profile = rate_options
+        .contains(&STARTUP_INTERVAL_MS)
+        .then_some((HOST as u8, STARTUP_INTERVAL_MS));
     Ok(Logitech {
         info,
         link: Mutex::new(link),
@@ -258,9 +275,8 @@ impl DeviceDriver for Logitech {
             .link
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let mode = link.call(self.mode, 2, &[])?[0];
+        let (mode, interval) = link.read_profile(self.mode, self.rate)?;
         let dpi = link.call(self.dpi, 2, &[0])?;
-        let interval = link.call(self.rate, 1, &[])?[0];
         let mut settings = [
             (MODE.into(), SettingValue::Choice(mode.into())),
             (
@@ -299,6 +315,9 @@ impl DeviceDriver for Logitech {
                 return Err(HubError::Invalid("HID++ profile mode".into()));
             };
             link.set_mode(self.mode, mode as u8)?;
+            if let Some((preferred_mode, _)) = &mut link.preferred_profile {
+                *preferred_mode = mode as u8;
+            }
             drop(link);
             if let Some(watcher) = &self.watcher {
                 watcher(HubEvent::StateChanged(self.info.id.clone()));
@@ -328,6 +347,9 @@ impl DeviceDriver for Logitech {
                     .find(|ms| 1000 / i64::from(*ms) == *hz)
                     .ok_or_else(|| HubError::Invalid(format!("{hz} Hz")))?;
                 link.set_report_interval(self.rate, ms)?;
+                if let Some((_, preferred_interval)) = &mut link.preferred_profile {
+                    *preferred_interval = ms;
+                }
             }
             _ => return Err(HubError::Invalid(id.clone())),
         }
@@ -370,6 +392,52 @@ mod tests {
         assert_eq!(reply(&frame, 1, 10, 0x2b).unwrap().unwrap()[..2], [3, 0x20]);
         assert!(reply(&frame[..7], 1, 10, 0x2b).is_err());
         assert!(reply(&[REPORT, 1, 0xff, 10, 0x2b, 2], 1, 10, 0x2b).is_err());
+    }
+
+    #[test]
+    fn restores_host_rate_after_a_timeout_and_onboard_reset() {
+        let mut link = Link {
+            channel: Channel::mock(),
+            slot: 1,
+            software_id: 0,
+            preferred_profile: Some((HOST as u8, STARTUP_INTERVAL_MS)),
+        };
+        assert!(link.read_profile(10, 11).is_err());
+
+        for (feature, address, value) in [
+            (10, 0x22, ONBOARD as u8),
+            (10, 0x13, 0),
+            (10, 0x24, HOST as u8),
+            (11, 0x15, 1),
+            (11, 0x26, 0),
+            (11, 0x17, STARTUP_INTERVAL_MS),
+        ] {
+            let mut frame = [0; 20];
+            frame[..5].copy_from_slice(&[REPORT, 1, feature, address, value]);
+            link.channel.mock_reply(&frame);
+        }
+
+        assert_eq!(link.read_profile(10, 11).unwrap(), (HOST as u8, 4));
+        let sent = link.channel.mock_sent();
+        assert_eq!(&sent[2][..5], &[REPORT, 1, 10, 0x13, HOST as u8]);
+        assert_eq!(&sent[5][..5], &[REPORT, 1, 11, 0x26, 4]);
+    }
+
+    #[test]
+    fn profile_check_respects_an_explicit_onboard_selection() {
+        let mut link = Link {
+            channel: Channel::mock(),
+            slot: 1,
+            software_id: 0,
+            preferred_profile: Some((ONBOARD as u8, STARTUP_INTERVAL_MS)),
+        };
+        for (feature, address, value) in [(10, 0x21, ONBOARD as u8), (11, 0x12, 1)] {
+            let mut frame = [0; 20];
+            frame[..5].copy_from_slice(&[REPORT, 1, feature, address, value]);
+            link.channel.mock_reply(&frame);
+        }
+        assert_eq!(link.read_profile(10, 11).unwrap(), (ONBOARD as u8, 1));
+        assert_eq!(link.channel.mock_sent().len(), 2);
     }
 
     #[test]

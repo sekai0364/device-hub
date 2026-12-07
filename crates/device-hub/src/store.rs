@@ -119,6 +119,8 @@ enum Job {
     Open,
     /// 全設定の読み込み — `gen` は発行時の submit_seq (応答の世代に使う)。
     Read { gen: u64 },
+    /// 無線の復帰後などに設定を確認する。応答がなければ次の周期まで待つ。
+    CheckSettings { gen: u64 },
     Apply(Change),
     /// 構成 (オンボードプロファイル) 切替 — 切替後に全設定を読み直す。
     /// `gen` は発行時の submit_seq (内部の読み直しの世代)。
@@ -597,7 +599,8 @@ impl Hub {
                 None
             }
             Msg::Scanned {
-                res: Ok(mut list), ..
+                gen,
+                res: Ok(mut list),
             } => {
                 self.scanned = true;
                 // 抜かれたデバイスのセッションを閉じる。
@@ -637,8 +640,18 @@ impl Hub {
                     .map(|d| d.id.clone())
                     .collect();
                 for id in ids {
-                    if !self.sessions.contains_key(&id) {
+                    let Some(s) = self.sessions.get_mut(&id) else {
                         self.open(&id, false);
+                        continue;
+                    };
+                    // HID++ タイムアウトの再試行と、接続中の設定確認 (6 秒間隔)。
+                    if s.info.driver == DriverKind::Logitech {
+                        if matches!(s.status, Status::Failed(_)) {
+                            s.status = Status::Opening;
+                            send_open(s);
+                        } else if gen.is_multiple_of(3) && s.ready() && s.pending == 0 {
+                            let _ = s.tx.send(Job::CheckSettings { gen: s.submit_seq });
+                        }
                     }
                 }
                 None
@@ -742,9 +755,15 @@ impl Hub {
             }
             Msg::ReadFailed { id, err } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
+                    let automatic_retry =
+                        s.info.driver == DriverKind::Logitech && s.status == Status::Opening;
+                    let quiet = automatic_retry && !s.read_notify;
                     s.read_notify = false;
-                    if s.state.is_none() {
+                    if s.state.is_none() || automatic_retry {
                         s.status = Status::Failed(err.clone());
+                    }
+                    if quiet {
+                        return None;
                     }
                 }
                 Some((format!("読み込みに失敗: {err}"), true))
@@ -1067,24 +1086,44 @@ fn worker(
                         err: e.to_string(),
                     }),
                 },
-                Job::Read { gen } => match driver.as_ref().map(|d| d.read()) {
-                    Some(Ok(st)) => send(Msg::State {
-                        id: id.clone(),
-                        gen,
-                        state: Box::new(st),
-                    }),
-                    Some(Err(e)) => {
-                        if matches!(e, devhub_core::backend::HubError::Disconnected) {
-                            backend.invalidate(&id);
-                            driver = None; // 古いハンドルを捨て、再オープンで取り直す。
-                        }
-                        send(Msg::ReadFailed {
+                Job::Read { gen } | Job::CheckSettings { gen } => {
+                    let background = matches!(job, Job::CheckSettings { .. });
+                    match driver.as_ref().map(|d| d.read()) {
+                        Some(Ok(st)) => send(Msg::State {
                             id: id.clone(),
-                            err: e.to_string(),
-                        })
+                            gen,
+                            state: Box::new(st),
+                        }),
+                        Some(Err(e)) => {
+                            let reopen = matches!(e, HubError::Disconnected)
+                                || (matches!(e, HubError::Io(_))
+                                    && driver.as_ref().is_some_and(|d| {
+                                        d.info().driver == DriverKind::Logitech
+                                    }));
+                            if reopen {
+                                backend.invalidate(&id);
+                                driver = None;
+                            }
+                            if background {
+                                !reopen
+                                    || send(Msg::OpenFailed {
+                                        id: id.clone(),
+                                        err: e.to_string(),
+                                    })
+                            } else {
+                                send(Msg::ReadFailed {
+                                    id: id.clone(),
+                                    err: e.to_string(),
+                                })
+                            }
+                        }
+                        None if background => send(Msg::OpenFailed {
+                            id: id.clone(),
+                            err: HubError::Disconnected.to_string(),
+                        }),
+                        None => true,
                     }
-                    None => true,
-                },
+                }
                 Job::Apply(c) => {
                     let (err, dead) = match &driver {
                         Some(d) => match d.apply(&c) {
